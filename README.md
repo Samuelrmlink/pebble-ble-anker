@@ -18,9 +18,9 @@ Direct BLE Central watchapp for the **Anker SOLIX C1000** (`A1761` / `B105`) bui
 - **Telemetry & Controls**:
   - **Dashboard**: SoC %, remaining runtime, BMS state & temperature (°C/°F), total In/Out W, AC/DC/USB status strip
   - **USB Ports (6)**: Individual state & wattage for USB-C1 (PD1), USB-C2 (PD2), USB-A1, USB-A2, USB-A3, USB-A4
-  - **Inverter & Outputs**: AC Inverter ON/OFF (with OFF confirmation), AC output W, AC frequency Hz, Smart AC, AC timer, DC/Car output ON/OFF, DC output W, Car power saving, DC timer
-  - **Charging & Limits**: Total input W, AC charging speed W, DC/Solar charging speed W, AC charge limit (200–1300 W adjustable), Ultra-Fast charging toggle, work limits, expansion battery
-  - **Display & System**: Display ON/OFF, ambient light bar (Off/Low/Mid/High/SOS), LCD brightness, temp unit, port memory, serial/FW/faults, BLE usage/budget
+  - **Inverter & Outputs**: AC Inverter ON/OFF (with OFF confirmation), AC output W, AC frequency Hz, Smart AC, adjustable AC shutoff timer (Off–24h), DC/Car output ON/OFF, DC output W, Car power saving, adjustable DC shutoff timer (Off–24h)
+  - **Charging & Limits**: Total input W, AC charging speed W, DC/Solar charging speed W, adjustable AC charge limit (100–1300 W in 50 W increments), Ultra-Fast charging toggle, work limits, expansion battery
+  - **Display & System**: Display ON/OFF, ambient light bar (Off/Low/Mid/High/SOS), LCD brightness, temp unit, port memory, adjustable device auto-off (Never / 30m–24h) & screen timeout (20s–30m), serial/FW/faults, BLE usage/budget & adjustable poll interval (2–60s)
 - **Key Management (Zero Baked-In Secrets)**:
   - No private keys, user IDs, or device MAC addresses are hardcoded in the repository or compiled `.pbw`. Credentials are stored exclusively in watch persistent flash (`persist_write_data`) and phone-side PebbleKit JS storage.
   - **On-watch local key generation**: Automatically generates a fresh hardware-RNG P-256 keypair + guest UUID via `app_crypto_p256_generate` on first connect (or manually under *Keys & Pairing*). Press the physical button on the C1000 once when prompted to authorize the watch.

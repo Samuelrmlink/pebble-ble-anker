@@ -100,12 +100,487 @@ static void toggle_ac_output(void) {
   }
 }
 
-static void step_ac_charge_limit(void) {
+/* ---- Interactive Numeric Value Adjuster Window ---- */
+typedef enum {
+  ADJ_LINEAR = 0, /* min..max with fixed step */
+  ADJ_PRESETS,    /* discrete preset list */
+  ADJ_TIMER_S,    /* 0..86400s with ergonomic 5m / 15m / 30m / 1h steps */
+} adj_mode_t;
+
+typedef void (*adj_format_fn_t)(int32_t val, char *buf, size_t cap);
+typedef bool (*adj_apply_fn_t)(int32_t val);
+
+typedef struct {
+  Window *win;
+  Layer *layer;
+  char title[28];
+  char range_hint[32];
+  adj_mode_t mode;
+  int32_t min_val;
+  int32_t max_val;
+  int32_t step;
+  const int32_t *presets;
+  size_t preset_count;
+  int32_t orig_val;
+  int32_t cur_val;
+  size_t cur_idx;
+  bool requires_ble;
+  adj_format_fn_t fmt;
+  adj_apply_fn_t apply;
+} adj_win_t;
+
+static adj_win_t s_adj;
+
+static void fmt_watts(int32_t v, char *buf, size_t cap) {
+  snprintf(buf, cap, "%ld W", (long)v);
+}
+
+static void fmt_seconds(int32_t v, char *buf, size_t cap) {
+  snprintf(buf, cap, "%ld sec", (long)v);
+}
+
+static void fmt_timer_s(int32_t v, char *buf, size_t cap) {
+  if (v <= 0) {
+    snprintf(buf, cap, "Off");
+    return;
+  }
+  uint32_t s = (uint32_t)v;
+  uint32_t h = s / 3600u;
+  uint32_t m = (s % 3600u) / 60u;
+  if (h > 0 && m > 0) {
+    snprintf(buf, cap, "%uh %02um", (unsigned)h, (unsigned)m);
+  } else if (h > 0) {
+    snprintf(buf, cap, "%u hr", (unsigned)h);
+  } else {
+    snprintf(buf, cap, "%u min", (unsigned)m);
+  }
+}
+
+static void fmt_dev_timeout_min(int32_t v, char *buf, size_t cap) {
+  if (v <= 0) {
+    snprintf(buf, cap, "Never");
+  } else if (v >= 60 && (v % 60) == 0) {
+    snprintf(buf, cap, "%ld hr", (long)(v / 60));
+  } else {
+    snprintf(buf, cap, "%ld min", (long)v);
+  }
+}
+
+static void fmt_scr_timeout_s(int32_t v, char *buf, size_t cap) {
+  if (v >= 60 && (v % 60) == 0) {
+    snprintf(buf, cap, "%ld min", (long)(v / 60));
+  } else {
+    snprintf(buf, cap, "%ld sec", (long)v);
+  }
+}
+
+static int32_t timer_step_up(int32_t v) {
+  if (v < 0) return 0;
+  if (v < 3600) return v + 300;          /* +5 min up to 1 hr */
+  if (v < 14400) return v + 900;         /* +15 min up to 4 hr */
+  if (v < 43200) return v + 1800;        /* +30 min up to 12 hr */
+  if (v < 86400) return v + 3600;        /* +1 hr up to 24 hr */
+  return 86400;
+}
+
+static int32_t timer_step_down(int32_t v) {
+  if (v <= 0) return 0;
+  if (v <= 3600) {
+    int32_t n = v - 300;
+    return n < 0 ? 0 : n;
+  }
+  if (v <= 14400) return v - 900;
+  if (v <= 43200) return v - 1800;
+  return v - 3600;
+}
+
+static int32_t timer_snap_initial(uint32_t raw_s) {
+  if (raw_s == 0) return 0;
+  if (raw_s >= 86400u) return 86400;
+  if (raw_s <= 3600u) {
+    return (int32_t)(((raw_s + 299u) / 300u) * 300u);
+  }
+  if (raw_s <= 14400u) {
+    return (int32_t)(((raw_s + 899u) / 900u) * 900u);
+  }
+  if (raw_s <= 43200u) {
+    return (int32_t)(((raw_s + 1799u) / 1800u) * 1800u);
+  }
+  return (int32_t)(((raw_s + 3599u) / 3600u) * 3600u);
+}
+
+static bool adj_at_max(void) {
+  if (s_adj.mode == ADJ_PRESETS) {
+    return s_adj.preset_count == 0 || s_adj.cur_idx + 1 >= s_adj.preset_count;
+  }
+  return s_adj.cur_val >= s_adj.max_val;
+}
+
+static bool adj_at_min(void) {
+  if (s_adj.mode == ADJ_PRESETS) {
+    return s_adj.cur_idx == 0;
+  }
+  return s_adj.cur_val <= s_adj.min_val;
+}
+
+static int adj_progress_pct(void) {
+  if (s_adj.mode == ADJ_PRESETS) {
+    if (s_adj.preset_count <= 1) return 100;
+    return (int)((s_adj.cur_idx * 100u) / (s_adj.preset_count - 1));
+  }
+  int32_t span = s_adj.max_val - s_adj.min_val;
+  if (span <= 0) return 100;
+  int32_t pos = s_adj.cur_val - s_adj.min_val;
+  if (pos < 0) pos = 0;
+  if (pos > span) pos = span;
+  return (int)((pos * 100) / span);
+}
+
+static void prv_adj_draw(Layer *layer, GContext *ctx) {
+  GRect b = layer_get_bounds(layer);
+  graphics_context_set_fill_color(ctx, GColorBlack);
+  graphics_fill_rect(ctx, b, 0, GCornerNone);
+
+  /* Right-edge ActionBar style rail (+ / check / -) */
+#if defined(PBL_ROUND)
+  int bar_w = 34;
+  int bar_x = b.size.w - bar_w;
+  int bar_y = 34;
+  int bar_h = b.size.h - 68;
+  int left_pad = 22;
+#elif defined(PBL_COLOR)
+  int bar_w = 28;
+  int bar_x = b.size.w - bar_w;
+  int bar_y = 0;
+  int bar_h = b.size.h;
+  int left_pad = 10;
+#else
+  int bar_w = 22;
+  int bar_x = b.size.w - bar_w;
+  int bar_y = 0;
+  int bar_h = b.size.h;
+  int left_pad = 6;
+#endif
+
+  GColor rail_bg = PBL_IF_COLOR_ELSE(GColorCobaltBlue, GColorWhite);
+  GColor rail_fg = PBL_IF_COLOR_ELSE(GColorWhite, GColorBlack);
+  GColor rail_dim = PBL_IF_COLOR_ELSE(GColorDukeBlue, GColorBlack);
+
+  graphics_context_set_fill_color(ctx, rail_bg);
+  graphics_fill_rect(ctx, GRect(bar_x, bar_y, bar_w, bar_h),
+                     PBL_IF_ROUND_ELSE(10, 0),
+                     PBL_IF_ROUND_ELSE(GCornersLeft, GCornerNone));
+
+  int cx = bar_x + bar_w / 2 - PBL_IF_ROUND_ELSE(2, 0);
+  int y_up = bar_y + bar_h / 6;
+  int y_ok = bar_y + bar_h / 2;
+  int y_dn = bar_y + (5 * bar_h) / 6;
+
+  /* Plus icon (UP) */
+  graphics_context_set_fill_color(ctx, adj_at_max() ? rail_dim : rail_fg);
+  graphics_fill_rect(ctx, GRect(cx - 5, y_up - 1, 11, 2), 0, GCornerNone);
+  graphics_fill_rect(ctx, GRect(cx - 1, y_up - 5, 2, 11), 0, GCornerNone);
+
+  /* Checkmark icon (SELECT) */
+  graphics_context_set_stroke_color(ctx, rail_fg);
+  graphics_context_set_stroke_width(ctx, 2);
+  graphics_draw_line(ctx, GPoint(cx - 5, y_ok), GPoint(cx - 1, y_ok + 4));
+  graphics_draw_line(ctx, GPoint(cx - 1, y_ok + 4), GPoint(cx + 6, y_ok - 4));
+
+  /* Minus icon (DOWN) */
+  graphics_context_set_fill_color(ctx, adj_at_min() ? rail_dim : rail_fg);
+  graphics_fill_rect(ctx, GRect(cx - 5, y_dn - 1, 11, 2), 0, GCornerNone);
+
+  /* Main content region */
+  int cw = bar_x - left_pad - 6;
+  int y_title = PBL_IF_ROUND_ELSE(44, PBL_IF_COLOR_ELSE(18, 10));
+  int y_hint  = y_title + PBL_IF_COLOR_ELSE(24, 20);
+  int y_val   = b.size.h / 2 - PBL_IF_COLOR_ELSE(22, 18);
+  int y_bar   = y_val + PBL_IF_COLOR_ELSE(42, 34);
+  int y_foot  = y_bar + 12;
+
+  graphics_context_set_text_color(ctx, GColorWhite);
+  graphics_draw_text(ctx, s_adj.title,
+                     fonts_get_system_font(PBL_IF_COLOR_ELSE(FONT_KEY_GOTHIC_18_BOLD, FONT_KEY_GOTHIC_14_BOLD)),
+                     GRect(left_pad, y_title, cw, 24),
+                     GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+
+  graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite));
+  graphics_draw_text(ctx, s_adj.range_hint,
+                     fonts_get_system_font(FONT_KEY_GOTHIC_14),
+                     GRect(left_pad, y_hint, cw, 18),
+                     GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+
+  char val_buf[24];
+  if (s_adj.fmt) s_adj.fmt(s_adj.cur_val, val_buf, sizeof(val_buf));
+  else snprintf(val_buf, sizeof(val_buf), "%ld", (long)s_adj.cur_val);
+
+  bool changed = (s_adj.cur_val != s_adj.orig_val);
+  graphics_context_set_text_color(ctx, changed ? PBL_IF_COLOR_ELSE(GColorCyan, GColorWhite) : GColorWhite);
+  graphics_draw_text(ctx, val_buf,
+                     fonts_get_system_font(PBL_IF_COLOR_ELSE(FONT_KEY_GOTHIC_28_BOLD, FONT_KEY_GOTHIC_24_BOLD)),
+                     GRect(left_pad, y_val, cw, 36),
+                     GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+
+  /* Visual progress track */
+  int track_x = left_pad + 6;
+  int track_w = cw - 12;
+  if (track_w > 20) {
+    graphics_context_set_fill_color(ctx, PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack));
+    graphics_fill_rect(ctx, GRect(track_x, y_bar, track_w, 6), 3, GCornersAll);
+#if !defined(PBL_COLOR)
+    graphics_context_set_stroke_color(ctx, GColorWhite);
+    graphics_context_set_stroke_width(ctx, 1);
+    graphics_draw_round_rect(ctx, GRect(track_x, y_bar, track_w, 6), 3);
+#endif
+    int pct = adj_progress_pct();
+    int fill_w = (track_w * pct) / 100;
+    if (fill_w < 6 && pct > 0) fill_w = 6;
+    if (fill_w > 0) {
+      graphics_context_set_fill_color(ctx, PBL_IF_COLOR_ELSE(GColorCyan, GColorWhite));
+      graphics_fill_rect(ctx, GRect(track_x, y_bar, fill_w, 6), 3, GCornersAll);
+    }
+  }
+
+  /* Footer: current value or connection status */
+  char foot[36];
+  if (s_adj.requires_ble && anker_ble_get_state() != ANKER_BLE_STREAMING) {
+    snprintf(foot, sizeof(foot), "Not connected");
+    graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorSunsetOrange, GColorWhite));
+  } else if (changed) {
+    char orig_buf[18];
+    if (s_adj.fmt) s_adj.fmt(s_adj.orig_val, orig_buf, sizeof(orig_buf));
+    else snprintf(orig_buf, sizeof(orig_buf), "%ld", (long)s_adj.orig_val);
+    snprintf(foot, sizeof(foot), "Was: %s", orig_buf);
+    graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorYellow, GColorWhite));
+  } else {
+    snprintf(foot, sizeof(foot), "UP/DN adj, SEL set");
+    graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite));
+  }
+  graphics_draw_text(ctx, foot,
+                     fonts_get_system_font(FONT_KEY_GOTHIC_14),
+                     GRect(left_pad, y_foot, cw, 20),
+                     GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+}
+
+static void prv_adj_up(ClickRecognizerRef r, void *ctx) {
+  (void)r; (void)ctx;
+  if (s_adj.mode == ADJ_PRESETS) {
+    if (s_adj.cur_idx + 1 < s_adj.preset_count) {
+      s_adj.cur_idx++;
+      s_adj.cur_val = s_adj.presets[s_adj.cur_idx];
+    }
+  } else if (s_adj.mode == ADJ_TIMER_S) {
+    s_adj.cur_val = timer_step_up(s_adj.cur_val);
+  } else {
+    int32_t next = s_adj.cur_val + s_adj.step;
+    if (next > s_adj.max_val) next = s_adj.max_val;
+    s_adj.cur_val = next;
+  }
+  if (s_adj.layer) layer_mark_dirty(s_adj.layer);
+}
+
+static void prv_adj_down(ClickRecognizerRef r, void *ctx) {
+  (void)r; (void)ctx;
+  if (s_adj.mode == ADJ_PRESETS) {
+    if (s_adj.cur_idx > 0) {
+      s_adj.cur_idx--;
+      s_adj.cur_val = s_adj.presets[s_adj.cur_idx];
+    }
+  } else if (s_adj.mode == ADJ_TIMER_S) {
+    s_adj.cur_val = timer_step_down(s_adj.cur_val);
+  } else {
+    int32_t next = s_adj.cur_val - s_adj.step;
+    if (next < s_adj.min_val) next = s_adj.min_val;
+    s_adj.cur_val = next;
+  }
+  if (s_adj.layer) layer_mark_dirty(s_adj.layer);
+}
+
+static void prv_adj_confirm(ClickRecognizerRef r, void *ctx) {
+  (void)r; (void)ctx;
+  adj_apply_fn_t fn = s_adj.apply;
+  int32_t val = s_adj.cur_val;
+  bool ok = fn ? fn(val) : true;
+  if (ok) {
+    vibes_short_pulse();
+    window_stack_pop(true);
+    ui_menu_refresh_all();
+  } else {
+    vibes_long_pulse();
+    if (s_adj.layer) layer_mark_dirty(s_adj.layer);
+  }
+}
+
+static void prv_adj_clicks(void *ctx) {
+  (void)ctx;
+  window_single_repeating_click_subscribe(BUTTON_ID_UP, 100, prv_adj_up);
+  window_single_repeating_click_subscribe(BUTTON_ID_DOWN, 100, prv_adj_down);
+  window_single_click_subscribe(BUTTON_ID_SELECT, prv_adj_confirm);
+}
+
+static void prv_adj_load(Window *w) {
+  Layer *root = window_get_root_layer(w);
+  s_adj.layer = layer_create(layer_get_bounds(root));
+  layer_set_update_proc(s_adj.layer, prv_adj_draw);
+  layer_add_child(root, s_adj.layer);
+}
+
+static void prv_adj_unload(Window *w) {
+  if (s_adj.layer) {
+    layer_destroy(s_adj.layer);
+    s_adj.layer = NULL;
+  }
+  window_destroy(w);
+  s_adj.win = NULL;
+}
+
+static void push_adjuster_common(const char *title, const char *range_hint,
+                                 bool requires_ble, adj_format_fn_t fmt, adj_apply_fn_t apply) {
+  if (s_adj.win) {
+    window_stack_remove(s_adj.win, false);
+  }
+  strncpy(s_adj.title, title, sizeof(s_adj.title) - 1);
+  s_adj.title[sizeof(s_adj.title) - 1] = 0;
+  strncpy(s_adj.range_hint, range_hint, sizeof(s_adj.range_hint) - 1);
+  s_adj.range_hint[sizeof(s_adj.range_hint) - 1] = 0;
+  s_adj.requires_ble = requires_ble;
+  s_adj.fmt = fmt;
+  s_adj.apply = apply;
+
+  s_adj.win = window_create();
+  window_set_click_config_provider(s_adj.win, prv_adj_clicks);
+  window_set_window_handlers(s_adj.win, (WindowHandlers){
+    .load = prv_adj_load,
+    .unload = prv_adj_unload,
+  });
+  window_stack_push(s_adj.win, true);
+}
+
+static void push_adjuster_linear(const char *title, const char *range_hint,
+                                 int32_t min_val, int32_t max_val, int32_t step,
+                                 int32_t cur_val, bool requires_ble,
+                                 adj_format_fn_t fmt, adj_apply_fn_t apply) {
+  memset(&s_adj, 0, sizeof(s_adj));
+  s_adj.mode = ADJ_LINEAR;
+  s_adj.min_val = min_val;
+  s_adj.max_val = max_val;
+  s_adj.step = step > 0 ? step : 1;
+  int32_t clamped = cur_val;
+  if (clamped < min_val) clamped = min_val;
+  if (clamped > max_val) clamped = max_val;
+  /* Snap to nearest step */
+  clamped = min_val + (((clamped - min_val) + s_adj.step / 2) / s_adj.step) * s_adj.step;
+  if (clamped > max_val) clamped = max_val;
+  s_adj.orig_val = cur_val;
+  s_adj.cur_val = clamped;
+  push_adjuster_common(title, range_hint, requires_ble, fmt, apply);
+}
+
+static void push_adjuster_presets(const char *title, const char *range_hint,
+                                  const int32_t *presets, size_t count,
+                                  int32_t cur_val, bool requires_ble,
+                                  adj_format_fn_t fmt, adj_apply_fn_t apply) {
+  memset(&s_adj, 0, sizeof(s_adj));
+  s_adj.mode = ADJ_PRESETS;
+  s_adj.presets = presets;
+  s_adj.preset_count = count;
+  size_t best = 0;
+  int32_t best_diff = 0x7FFFFFFF;
+  for (size_t i = 0; i < count; i++) {
+    int32_t diff = presets[i] - cur_val;
+    if (diff < 0) diff = -diff;
+    if (diff < best_diff) {
+      best_diff = diff;
+      best = i;
+    }
+  }
+  s_adj.cur_idx = best;
+  s_adj.cur_val = presets[best];
+  s_adj.orig_val = cur_val;
+  push_adjuster_common(title, range_hint, requires_ble, fmt, apply);
+}
+
+static void push_adjuster_timer(const char *title, uint32_t cur_sec, adj_apply_fn_t apply) {
+  memset(&s_adj, 0, sizeof(s_adj));
+  s_adj.mode = ADJ_TIMER_S;
+  s_adj.min_val = 0;
+  s_adj.max_val = 86400;
+  s_adj.cur_val = timer_snap_initial(cur_sec);
+  s_adj.orig_val = s_adj.cur_val;
+  push_adjuster_common(title, "Off - 24 hr", true, fmt_timer_s, apply);
+}
+
+/* Specific adjuster launchers */
+static bool apply_ac_charge_limit(int32_t v) {
+  return anker_ble_send_setter(ANKER_SET_AC_CHARGE_POWER_W, 2, (uint32_t)v);
+}
+
+static void open_ac_charge_limit_adj(void) {
   const anker_c1000_state_t *t = anker_ble_telemetry();
-  uint16_t cur = t->ac_charge_limit_w;
-  uint16_t next = (cur < 200 || cur >= 1300) ? 200 : (uint16_t)(((cur / 100) + 1) * 100);
-  anker_ble_send_setter(ANKER_SET_AC_CHARGE_POWER_W, 2, next);
-  vibes_short_pulse();
+  int32_t cur = t->ac_charge_limit_w ? (int32_t)t->ac_charge_limit_w : 500;
+  push_adjuster_linear("AC Charge Limit", "100 - 1300 W (50W)", 100, 1300, 50, cur,
+                       true, fmt_watts, apply_ac_charge_limit);
+}
+
+static bool apply_ac_timer(int32_t v) {
+  return anker_ble_send_setter(ANKER_SET_AC_COUNTDOWN_S, 4, (uint32_t)v);
+}
+
+static void open_ac_timer_adj(void) {
+  const anker_c1000_state_t *t = anker_ble_telemetry();
+  push_adjuster_timer("AC Shutoff Timer", t->ac_countdown_s, apply_ac_timer);
+}
+
+static bool apply_dc_timer(int32_t v) {
+  return anker_ble_send_setter(ANKER_SET_CAR_COUNTDOWN_S, 4, (uint32_t)v);
+}
+
+static void open_dc_timer_adj(void) {
+  const anker_c1000_state_t *t = anker_ble_telemetry();
+  push_adjuster_timer("DC Shutoff Timer", t->car_countdown_s, apply_dc_timer);
+}
+
+static const int32_t k_dev_timeout_presets[] = { 0, 30, 60, 120, 240, 360, 720, 1440 };
+
+static bool apply_dev_timeout(int32_t v) {
+  return anker_ble_send_setter(ANKER_SET_DEVICE_TIMEOUT, 2, (uint32_t)v);
+}
+
+static void open_dev_timeout_adj(void) {
+  const anker_c1000_state_t *t = anker_ble_telemetry();
+  push_adjuster_presets("Device Auto-Off", "Never / 30m - 24h",
+                        k_dev_timeout_presets, sizeof(k_dev_timeout_presets) / sizeof(int32_t),
+                        (int32_t)t->device_timeout_min, true,
+                        fmt_dev_timeout_min, apply_dev_timeout);
+}
+
+static const int32_t k_scr_timeout_presets[] = { 20, 30, 60, 300, 1800 };
+
+static bool apply_scr_timeout(int32_t v) {
+  return anker_ble_send_setter(ANKER_SET_SCREEN_TIMEOUT, 2, (uint32_t)v);
+}
+
+static void open_scr_timeout_adj(void) {
+  const anker_c1000_state_t *t = anker_ble_telemetry();
+  push_adjuster_presets("Screen Timeout", "20s - 30 min",
+                        k_scr_timeout_presets, sizeof(k_scr_timeout_presets) / sizeof(int32_t),
+                        (int32_t)t->screen_timeout_s, true,
+                        fmt_scr_timeout_s, apply_scr_timeout);
+}
+
+static bool apply_poll_interval(int32_t v) {
+  anker_creds_t *cr = anker_creds_mut();
+  cr->poll_sec = (uint16_t)v;
+  anker_creds_save();
+  anker_ble_poll_now();
+  return true;
+}
+
+static void open_poll_interval_adj(void) {
+  const anker_creds_t *cr = anker_creds_get();
+  push_adjuster_linear("Poll Interval", "2 - 60 sec", 2, 60, 1, (int32_t)cr->poll_sec,
+                       false, fmt_seconds, apply_poll_interval);
 }
 
 static void style_menu(MenuLayer *ml) {
@@ -222,7 +697,7 @@ static void detail_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, vo
         case 4:
           anker_format_timer(t->ac_countdown_s, tbuf, sizeof(tbuf));
           snprintf(title, sizeof(title), "AC Shutoff Timer");
-          snprintf(sub, sizeof(sub), "%s", tbuf);
+          snprintf(sub, sizeof(sub), "%s (tap to adjust)", tbuf);
           break;
         case 5:
           snprintf(title, sizeof(title), "DC / Car Output");
@@ -240,7 +715,7 @@ static void detail_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, vo
         case 8:
           anker_format_timer(t->car_countdown_s, tbuf, sizeof(tbuf));
           snprintf(title, sizeof(title), "DC Shutoff Timer");
-          snprintf(sub, sizeof(sub), "%s", tbuf);
+          snprintf(sub, sizeof(sub), "%s (tap to adjust)", tbuf);
           break;
       }
       break;
@@ -265,7 +740,7 @@ static void detail_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, vo
           break;
         case 3:
           snprintf(title, sizeof(title), "AC Charge Limit");
-          snprintf(sub, sizeof(sub), "%u W (tap +100W)", (unsigned)t->ac_charge_limit_w);
+          snprintf(sub, sizeof(sub), "%u W (tap to adjust)", (unsigned)t->ac_charge_limit_w);
           break;
         case 4:
           snprintf(title, sizeof(title), "Ultra-Fast Charge");
@@ -320,15 +795,20 @@ static void detail_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, vo
           snprintf(title, sizeof(title), "Port Memory");
           snprintf(sub, sizeof(sub), "%s (tap to toggle)", t->output_port_memory ? "ON" : "OFF");
           break;
-        case 5:
+        case 5: {
+          char dbuf[16];
+          fmt_dev_timeout_min((int32_t)t->device_timeout_min, dbuf, sizeof(dbuf));
           snprintf(title, sizeof(title), "Device Auto-Off");
-          if (t->device_timeout_min == 0) snprintf(sub, sizeof(sub), "Never");
-          else snprintf(sub, sizeof(sub), "%u min", (unsigned)t->device_timeout_min);
+          snprintf(sub, sizeof(sub), "%s (tap to adjust)", dbuf);
           break;
-        case 6:
+        }
+        case 6: {
+          char sbuf[16];
+          fmt_scr_timeout_s((int32_t)t->screen_timeout_s, sbuf, sizeof(sbuf));
           snprintf(title, sizeof(title), "Screen Timeout");
-          snprintf(sub, sizeof(sub), "%u sec", (unsigned)t->screen_timeout_s);
+          snprintf(sub, sizeof(sub), "%s (tap to adjust)", sbuf);
           break;
+        }
       }
       break;
     }
@@ -469,7 +949,7 @@ static void detail_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, vo
           break;
         case 5:
           snprintf(title, sizeof(title), "Poll Interval");
-          snprintf(sub, sizeof(sub), "Every %u sec", (unsigned)cr->poll_sec);
+          snprintf(sub, sizeof(sub), "Every %u sec (adjust)", (unsigned)cr->poll_sec);
           break;
       }
       break;
@@ -488,12 +968,14 @@ static void detail_select(MenuLayer *ml, MenuIndex *idx, void *data) {
     case UI_DETAIL_INVERTER:
       if (idx->row == 0) toggle_ac_output();
       else if (idx->row == 3) { anker_ble_send_setter(ANKER_SET_SMART_AC, 1, t->smart_ac_output ? 0 : 1); vibes_short_pulse(); }
+      else if (idx->row == 4) open_ac_timer_adj();
       else if (idx->row == 5) { anker_ble_send_setter(ANKER_SET_CAR_OUTPUT, 1, t->car_output_enabled ? 0 : 1); vibes_short_pulse(); }
       else if (idx->row == 7) { anker_ble_send_setter(ANKER_SET_CAR_POWER_SAVING, 1, t->car_power_saving ? 0 : 1); vibes_short_pulse(); }
+      else if (idx->row == 8) open_dc_timer_adj();
       break;
 
     case UI_DETAIL_CHARGING:
-      if (idx->row == 3) step_ac_charge_limit();
+      if (idx->row == 3) open_ac_charge_limit_adj();
       else if (idx->row == 4) { anker_ble_send_setter(ANKER_SET_ULTRA_FAST, 1, t->ultra_fast_charging ? 0 : 1); vibes_short_pulse(); }
       break;
 
@@ -511,6 +993,10 @@ static void detail_select(MenuLayer *ml, MenuIndex *idx, void *data) {
       } else if (idx->row == 4) {
         anker_ble_send_setter(ANKER_SET_PORT_MEMORY, 1, t->output_port_memory ? 0 : 1);
         vibes_short_pulse();
+      } else if (idx->row == 5) {
+        open_dev_timeout_adj();
+      } else if (idx->row == 6) {
+        open_scr_timeout_adj();
       }
       break;
 
@@ -552,6 +1038,14 @@ static void detail_select(MenuLayer *ml, MenuIndex *idx, void *data) {
         anker_creds_clear_target();
         vibes_short_pulse();
         menu_layer_reload_data(d->ml);
+      }
+      break;
+
+    case UI_DETAIL_RADIO:
+      if (idx->row == 5) {
+        open_poll_interval_adj();
+      } else {
+        anker_ble_poll_now();
       }
       break;
 
@@ -675,7 +1169,7 @@ static void main_draw_row(GContext *ctx, const Layer *cell, MenuIndex *idx, void
         menu_cell_basic_draw(ctx, cell, "DC / Car Output", sub, NULL);
         return;
       case 2:
-        snprintf(sub, sizeof(sub), "%u W (tap +100W)", (unsigned)t->ac_charge_limit_w);
+        snprintf(sub, sizeof(sub), "%u W (tap to adjust)", (unsigned)t->ac_charge_limit_w);
         menu_cell_basic_draw(ctx, cell, "AC Charge Limit", sub, NULL);
         return;
       case 3:
@@ -732,7 +1226,7 @@ static void main_select(MenuLayer *ml, MenuIndex *idx, void *data) {
   } else if (idx->section == 1) {
     if (idx->row == 0) toggle_ac_output();
     else if (idx->row == 1) { anker_ble_send_setter(ANKER_SET_CAR_OUTPUT, 1, t->car_output_enabled ? 0 : 1); vibes_short_pulse(); }
-    else if (idx->row == 2) step_ac_charge_limit();
+    else if (idx->row == 2) open_ac_charge_limit_adj();
     else if (idx->row == 3) { anker_ble_send_setter(ANKER_SET_ULTRA_FAST, 1, t->ultra_fast_charging ? 0 : 1); vibes_short_pulse(); }
     else if (idx->row == 4) { anker_ble_send_setter(ANKER_SET_AMBIENT_LIGHT, 1, (t->ambient_light + 1) % 5); vibes_short_pulse(); }
     else if (idx->row == 5) ui_menu_push_detail(UI_DETAIL_DISPLAY);
@@ -799,5 +1293,8 @@ void ui_menu_refresh_all(void) {
   }
   if (s_detail.ml) {
     menu_layer_reload_data(s_detail.ml);
+  }
+  if (s_adj.layer) {
+    layer_mark_dirty(s_adj.layer);
   }
 }
