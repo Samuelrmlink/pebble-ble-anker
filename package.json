@@ -1,0 +1,43 @@
+{
+  "name": "pebble-anker-solix",
+  "author": "Samuel Hedrick",
+  "version": "1.0.0",
+  "keywords": [
+    "pebble-app"
+  ],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "SOLIX C1000",
+    "uuid": "8c85c100-0302-41c5-b46e-cf057c562025",
+    "sdkVersion": "3",
+    "enableMultiJS": true,
+    "targetPlatforms": [
+      "emery",
+      "flint",
+      "gabbro"
+    ],
+    "watchapp": {
+      "watchface": false
+    },
+    "messageKeys": [
+      "CMD",
+      "PRIV_HEX",
+      "PUB_HEX",
+      "USER_ID",
+      "TARGET_MAC",
+      "POLL_SEC",
+      "TZ_OFFSET",
+      "KEY_MODE",
+      "AUTO_CONNECT",
+      "TEMP_UNIT",
+      "ACK_STATUS"
+    ],
+    "resources": {
+      "media": []
+    },
+    "capabilities": [
+      "configurable"
+    ]
+  }
+}

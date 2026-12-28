@@ -1,0 +1,10 @@
+build/
+build-cmake/
+firmware/
+.lock-waf*
+.waf*
+test/host_test
+*.o
+*.pbw
+*.pbz
+node_modules/
